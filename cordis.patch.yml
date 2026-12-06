@@ -3,6 +3,11 @@
       name: 'dsh-next-step-suggestion'
       config:
         maxInputBytes: 6000
-        # Ceiling includes non-disableable reasoning tokens on thinking models (mirrors dsh-session-title-llm).
-        maxOutputTokens: 4096
-        timeoutMs: 30000
+        # Ceiling includes reasoning tokens; a suggestion needs ~20 visible tokens, so runaway
+        # reasoning is cut off (and discarded) instead of blocking the composer for 20-30 s.
+        maxOutputTokens: 1024
+        timeoutMs: 12000
+        # Optional: explicit reasoning effort (used only when the model declares it; default = lowest declared).
+        # reasoningEffort: low
+        # Optional: one JSON line per suggestion request under $DSH_HOME (true) or at a given path.
+        # debugLog: true

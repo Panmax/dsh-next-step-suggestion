@@ -55,7 +55,7 @@ dsh plugin --profile web remove dsh-next-step-suggestion
 
 ## Configuration
 
-Configure directly in **Plugins → Next-step suggestion** (select whether to follow the active session's model or pin a dedicated lightweight provider/model, plus collapsible advanced limits), or set optional fields under the `next-step-suggestion` entry in `cordis.patch.yml`:
+Configure directly in **Plugins → Next-step suggestion** (select whether to follow the active session's model or pin a dedicated lightweight provider/model, plus collapsible advanced limits, reasoning effort and an optional debug log), or set optional fields under the `next-step-suggestion` entry in `cordis.patch.yml`:
 
 ```yaml
 - insert:
@@ -63,8 +63,10 @@ Configure directly in **Plugins → Next-step suggestion** (select whether to fo
       name: 'dsh-next-step-suggestion'
       config:
         maxInputBytes: 6000
-        maxOutputTokens: 4096
-        timeoutMs: 30000
+        maxOutputTokens: 1024
+        timeoutMs: 12000
+        # reasoningEffort: low      # optional; empty = lowest effort the model declares
+        # debugLog: true            # optional; true = default file, or an absolute path
         # Optional explicit route override (defaults to the active session's model):
         # provider: deepseek
         # model: deepseek-flash
@@ -73,14 +75,27 @@ Configure directly in **Plugins → Next-step suggestion** (select whether to fo
 | Field | Default | Description |
 | --- | --- | --- |
 | `maxInputBytes` | `6000` | Maximum UTF-8 bytes of recent turn summary sent to the auxiliary model call. |
-| `maxOutputTokens` | `4096` | Output token ceiling (accommodates thinking models whose non-disableable reasoning tokens share `maxTokens`). |
-| `timeoutMs` | `30000` | End-to-end deadline in milliseconds for one background suggestion call. |
+| `maxOutputTokens` | `1024` | Output token ceiling, including reasoning tokens. Suggestions need ~20 visible tokens; a reasoning run that hits the ceiling is discarded instead of blocking the composer. |
+| `timeoutMs` | `12000` | End-to-end deadline in milliseconds for one background suggestion call. |
+| `reasoningEffort` | *(unset)* | Optional explicit effort id (e.g. `low`). It is used only when the model declares that effort; otherwise the lowest declared effort is used. Unset = lowest declared effort (by rank `none < off < minimal < low < medium < high < xhigh < max`, not by declaration order). |
+| `debugLog` | `false` | `true` appends one JSON line per suggestion request to `$DSH_HOME/next-step-suggestion.debug.jsonl` (default `~/.dsh/`); a string selects another file (relative paths resolve against `$DSH_HOME`). Lines carry timing, effort, outcome and errors plus the model output — never the prompt. |
 | `provider` | Session route | Optional explicit LLM provider id (must be supplied together with `model`). |
 | `model` | Session route | Optional explicit model id (must be supplied together with `provider`). |
 
+### Debug log
+
+With `debugLog: true`, every `/suggest` request writes one line, for example:
+
+```json
+{"event":"suggest","sessionId":"…","turn":7,"status":"ready","reason":null,"ms":2831,"llmCall":true,"route":"deepseek/deepseek-flash","effort":"low","effortFallback":false,"promptBytes":1238,"finish":"stop","suggestion":"跑一遍回归测试并提交"}
+{"event":"suggest","sessionId":"…","turn":8,"status":"none","reason":"timeout","ms":12000,"llmCall":true,"route":"…","effort":"low","error":"SUGGESTION_TIMEOUT"}
+```
+
+`status` is `ready | none | ineligible`; `reason` for `none` is `none` (model answered `NONE`), `rejected-output`, `timeout`, `aborted`, `error`, `tool-call`, or `finish-<kind>`; ineligible reasons are the idle checks (`agent-running`, `subagent-running`, …). Requests that never reach the LLM have `llmCall: false`. Configuration changes are logged as `{"event":"config",…}`. Log I/O errors never affect suggestions; they are only counted in the plugin's `stats().debugLogErrors`.
+
 ## Architecture
 
-- **Host (`index.js`, `src/host.js`, `src/context.js`)** — Registers `POST /api/next-step-suggestion/suggest` on `ctx.webServer` behind `ctx.connection.requestRejection` authentication, verifies `agent.status === 'idle'` and `turn/end` (`completed`) on `ctx.agents`, extracts bounded context, deduplicates per `(sessionId, turn)`, calls `ctx.llm.prepareCall` at minimum reasoning effort without tools, and aborts in-flight calls on `agent/status` (`running`) or `session/disposed`.
+- **Host (`index.js`, `src/host.js`, `src/context.js`)** — Registers `POST /api/next-step-suggestion/suggest` on `ctx.webServer` behind `ctx.connection.requestRejection` authentication, verifies `agent.status === 'idle'` and `turn/end` (`completed`) on `ctx.agents`, extracts bounded context, deduplicates per `(sessionId, turn)`, calls `ctx.llm.prepareCall` at the model's lowest declared reasoning effort (by rank, or the configured `reasoningEffort` when the model declares it) without tools, aborts in-flight calls on `agent/status` (`running`) or `session/disposed`, and optionally records a JSONL debug log.
 - **Client (`client.js`, `src/client-core.js`, `src/client-entry.js`)** — Registers into `conversation.input.overlay`, subscribes to `useSession`, `useInput`, `useProjection('turnOutline' | 'conversationContinuation')`, `ctx.inputTriggers`, and `ctx.commandUi`, styles exclusively with `--dsw-*` theme tokens, and arbitrates bubble-phase `keydown` events after Lexical's `COMMAND_PRIORITY_CRITICAL` handlers.
 
 ## Development

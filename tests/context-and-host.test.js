@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 
@@ -7,10 +10,15 @@ import {
   CONFIG_ROUTE_PATH,
   createSuggestionCoordinator,
   createSuggestRouteHandler,
+  DEFAULT_DEBUG_LOG_FILENAME,
+  defaultDebugLogPath,
   resolveHostConfig,
+  selectReasoningEffort,
   SUGGEST_ROUTE_PATH,
 } from '../src/host.js'
 import { apply as applyHostPlugin, Config as ExportedPluginConfig } from '../index.js'
+
+const dshHome = dirname(defaultDebugLogPath())
 
 function buildCompletedSessionEvents({
   turn = 1,
@@ -302,14 +310,156 @@ test('manual-verification reply is sent to the suggestion LLM with the NONE rule
 test('resolveHostConfig validates bounds and provider/model pairing', () => {
   const defaults = resolveHostConfig()
   assert.equal(defaults.maxInputBytes, 6000)
-  assert.equal(defaults.maxOutputTokens, 4096)
-  assert.equal(defaults.timeoutMs, 30000)
+  assert.equal(defaults.maxOutputTokens, 1024)
+  assert.equal(defaults.timeoutMs, 12000)
+  assert.equal(defaults.reasoningEffort, null)
+  assert.equal(defaults.debugLog, null)
 
   assert.throws(() => resolveHostConfig({ maxInputBytes: 0 }), /maxInputBytes/)
   assert.throws(() => resolveHostConfig({ provider: 'deepseek' }), /together/)
   const explicit = resolveHostConfig({ provider: 'deepseek', model: 'deepseek-chat', timeoutMs: 5000 })
   assert.equal(explicit.provider, 'deepseek')
   assert.equal(explicit.model, 'deepseek-chat')
+
+  // reasoningEffort: optional single token; debugLog: false | true | path.
+  assert.throws(() => resolveHostConfig({ reasoningEffort: 3 }), /reasoningEffort must be a string/)
+  assert.throws(() => resolveHostConfig({ reasoningEffort: 'very high' }), /single token/)
+  assert.throws(() => resolveHostConfig({ debugLog: '  ' }), /debugLog must be a boolean/)
+  assert.throws(() => resolveHostConfig({ debugLog: 1 }), /debugLog must be a boolean/)
+  assert.equal(resolveHostConfig({ reasoningEffort: ' low ', debugLog: false }).reasoningEffort, 'low')
+  assert.equal(resolveHostConfig({ reasoningEffort: null }).reasoningEffort, null)
+  assert.equal(resolveHostConfig({ debugLog: '~/nss.jsonl' }).debugLog, join(homedir(), 'nss.jsonl'))
+  assert.equal(resolveHostConfig({ debugLog: 'nss.jsonl' }).debugLog, join(dshHome, 'nss.jsonl'))
+  assert.equal(resolveHostConfig({ debugLog: true }).debugLog, join(dshHome, DEFAULT_DEBUG_LOG_FILENAME))
+  assert.equal(defaultDebugLogPath(), join(dshHome, DEFAULT_DEBUG_LOG_FILENAME))
+})
+
+test('selectReasoningEffort picks the least declared effort by rank, not declaration order', () => {
+  assert.equal(selectReasoningEffort(undefined, undefined), undefined)
+  assert.equal(selectReasoningEffort([], undefined), undefined)
+  assert.equal(selectReasoningEffort([{ id: '' }, null], undefined), undefined)
+
+  // Routing groups that declare a single effort still resolve to that effort.
+  assert.equal(selectReasoningEffort([{ id: 'max' }], undefined), 'max')
+  // Declaration order is not trustworthy: rank decides.
+  assert.equal(selectReasoningEffort([{ id: 'high' }, { id: 'low' }, { id: 'max' }], undefined), 'low')
+  assert.equal(selectReasoningEffort([{ id: 'low' }, { id: 'off' }, { id: 'high' }], undefined), 'off')
+  assert.equal(selectReasoningEffort([{ id: 'minimal' }, { id: 'none' }], undefined), 'none')
+  // Unknown ids rank after known ones but keep declaration order among themselves.
+  assert.equal(selectReasoningEffort([{ id: 'turbo' }, { id: 'low' }], undefined), 'low')
+  assert.equal(selectReasoningEffort([{ id: 'turbo' }, { id: 'warp' }], undefined), 'turbo')
+
+  // Explicit effort wins only when the model declares it; otherwise it falls back to the least effort.
+  assert.equal(selectReasoningEffort([{ id: 'low' }, { id: 'high' }], 'high'), 'high')
+  assert.equal(selectReasoningEffort([{ id: 'low' }, { id: 'high' }], 'medium'), 'low')
+  assert.equal(selectReasoningEffort([{ id: 'max' }], 'low'), 'max')
+  assert.equal(selectReasoningEffort([{ id: 'max' }], null), 'max')
+})
+
+test('optional debug log records every suggestion request with timing, effort, outcome, and errors', async () => {
+  // `$DSH_HOME` redirects the default log location; relative paths resolve against it.
+  const logDir = await mkdtemp(join(tmpdir(), 'nss-debug-'))
+  const previousDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = logDir
+  try {
+    assert.equal(defaultDebugLogPath(), join(logDir, DEFAULT_DEBUG_LOG_FILENAME))
+    assert.equal(resolveHostConfig({ debugLog: 'sub/suggest.jsonl' }).debugLog, join(logDir, 'sub', 'suggest.jsonl'))
+
+    const logPath = join(logDir, 'sub', 'suggest.jsonl')
+    let mode = 'ready'
+    let llmCalls = 0
+    const agent = {
+      id: 'sess-log',
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [] },
+      model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+      session: { id: 'sess-log', header: {}, snapshotEvents: () => buildCompletedSessionEvents({ turn: 1 }) },
+    }
+    const ctx = {
+      agents: { get: id => (id === 'sess-log' ? agent : undefined) },
+      llm: {
+        async prepareCall(config, signal, configure) {
+          llmCalls += 1
+          return {
+            config: configure(config, { reasoning: { efforts: [{ id: 'high' }, { id: 'low' }] } }),
+            async *stream() {
+              if (mode === 'timeout') {
+                await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+                return
+              }
+              if (mode === 'error') throw new Error('upstream 503')
+              const text = mode === 'none'
+                ? 'NONE'
+                : (mode === 'rejected' ? '```\n运行相关回归测试\n```' : '运行相关回归测试')
+              yield { type: 'text-delta', index: 0, text }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            },
+          }
+        },
+      },
+    }
+    // Explicit `medium` is undeclared -> falls back to the least declared effort (`low`) instead of failing.
+    const coordinator = createSuggestionCoordinator(ctx, { timeoutMs: 200, debugLog: logPath, reasoningEffort: 'medium' })
+    assert.equal(coordinator.debugLogPath, logPath)
+
+    // Ineligible requests (no LLM call) are logged too, so client re-request patterns stay visible.
+    agent.status = 'running'
+    assert.equal((await coordinator.suggest('sess-log', 1)).reason, 'agent-running')
+    agent.status = 'idle'
+    assert.equal((await coordinator.suggest('sess-log', 1)).status, 'ready')
+    await coordinator.suggest('sess-log', 1) // cached replay of the same turn
+
+    for (const [turn, nextMode] of [[2, 'none'], [3, 'rejected'], [4, 'timeout'], [5, 'error']]) {
+      agent.session.snapshotEvents = () => buildCompletedSessionEvents({ turn })
+      mode = nextMode
+      assert.equal((await coordinator.suggest('sess-log', turn)).status, 'none')
+    }
+    assert.equal(llmCalls, 5)
+    assert.equal(coordinator.stats().debugLogErrors, 0)
+
+    const entries = (await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(
+      entries.map(e => [e.event, e.turn, e.status, e.reason, e.llmCall]),
+      [
+        ['suggest', null, 'ineligible', 'agent-running', false],
+        ['suggest', 1, 'ready', null, true],
+        ['suggest', 1, 'ready', null, false],
+        ['suggest', 2, 'none', 'none', true],
+        ['suggest', 3, 'none', 'rejected-output', true],
+        ['suggest', 4, 'none', 'timeout', true],
+        ['suggest', 5, 'none', 'error', true],
+      ],
+    )
+    const [ready, none, rejected, timeout, error] = entries.filter(e => e.llmCall)
+    assert.equal(entries[0].sessionId, 'sess-log')
+    assert.equal(ready.suggestion, '运行相关回归测试')
+    assert.equal(ready.route, 'deepseek/deepseek-chat')
+    assert.equal(ready.effort, 'low')
+    assert.equal(ready.effortFallback, true)
+    assert.equal(ready.finish, 'stop')
+    assert.equal(ready.promptBytes, Buffer.byteLength(extractTurnContext(buildCompletedSessionEvents({ turn: 1 }), 6000).promptInput, 'utf8'))
+    assert.equal(typeof ready.ms, 'number')
+    assert.equal(none.raw, 'NONE')
+    assert.equal(none.suggestion, undefined)
+    assert.equal(rejected.raw, '```\n运行相关回归测试\n```')
+    assert.ok(timeout.ms >= 200)
+    assert.equal(timeout.error, 'SUGGESTION_TIMEOUT')
+    assert.equal(timeout.finish, undefined)
+    assert.equal(error.error, 'upstream 503')
+    for (const e of entries) assert.equal(e.route === undefined, !e.llmCall)
+
+    // Disabling the log detaches the sink; a missing parent directory is created on first write.
+    await coordinator.updateConfig({ debugLog: false })
+    assert.equal(coordinator.debugLogPath, null)
+    await coordinator.suggest('sess-log', 5)
+    const afterDisable = (await readFile(logPath, 'utf8')).trim().split('\n')
+    assert.equal(afterDisable.length, entries.length + 1) // one `config` event, no further `suggest` lines
+    assert.equal(JSON.parse(afterDisable.at(-1)).event, 'config')
+  } finally {
+    if (previousDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousDshHome
+    await rm(logDir, { recursive: true, force: true })
+  }
 })
 
 test('coordinator calls LLM at most once per completed turn, passes no tools, writes no session events, and aborts on new turn', async () => {
@@ -858,9 +1008,11 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
     method: 'POST',
     body: JSON.stringify({ sessionId: 'sess-cfg', expectedTurn: 1 }),
   })
-  assert.deepEqual(usedRoutes[0], { provider: 'anthropic', model: 'claude-opus-4-6', maxTokens: 4096 })
+  assert.deepEqual(usedRoutes[0], { provider: 'anthropic', model: 'claude-opus-4-6', maxTokens: 1024 })
 
   // POST pins lightweight `deepseek/deepseek-chat` and `maxOutputTokens: 2048` -> persists via ConfigEditor & switches route immediately!
+  // `reasoningEffort` and a `debugLog` path ride along and are persisted verbatim.
+  const debugLogPath = join(tmpdir(), `nss-cfg-route-${process.pid}.jsonl`)
   const savedCustom = await callRoute(CONFIG_ROUTE_PATH, {
     method: 'POST',
     body: JSON.stringify({
@@ -869,16 +1021,23 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
       timeoutMs: 15000,
       provider: 'deepseek',
       model: 'deepseek-chat',
+      reasoningEffort: 'low',
+      debugLog: debugLogPath,
     }),
   })
   assert.equal(savedCustom.statusCode, 200)
+  assert.equal(savedCustom.json.config.reasoningEffort, 'low')
+  assert.equal(savedCustom.json.config.debugLog, debugLogPath)
   assert.deepEqual(persistedConfig, {
     maxInputBytes: 5000,
     maxOutputTokens: 2048,
     timeoutMs: 15000,
     provider: 'deepseek',
     model: 'deepseek-chat',
+    reasoningEffort: 'low',
+    debugLog: debugLogPath,
   })
+  assert.equal((await callRoute(CONFIG_ROUTE_PATH)).json.debugLogDefaultPath, defaultDebugLogPath())
 
   currentTurn = 2
   await callRoute(SUGGEST_ROUTE_PATH, {
@@ -887,7 +1046,7 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
   })
   assert.deepEqual(usedRoutes[1], { provider: 'deepseek', model: 'deepseek-chat', maxTokens: 2048 })
 
-  // POST with `provider: null, model: null` omits route keys cleanly so ConfigEditor can drop redundant overrides.
+  // POST with `provider: null, model: null, reasoningEffort: null, debugLog: false` omits optional keys cleanly so ConfigEditor can drop redundant overrides.
   const resetRes = await callRoute(CONFIG_ROUTE_PATH, {
     method: 'POST',
     body: JSON.stringify({
@@ -896,6 +1055,8 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
       timeoutMs: 30000,
       provider: null,
       model: null,
+      reasoningEffort: null,
+      debugLog: false,
     }),
   })
   assert.equal(resetRes.statusCode, 200)
@@ -904,6 +1065,18 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
     maxOutputTokens: 4096,
     timeoutMs: 30000,
   })
+
+  // While enabled, the debug log recorded the pinned-turn LLM call and both config changes (one JSON line each).
+  const logLines = (await readFile(debugLogPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(logLines.map(e => e.event), ['config', 'suggest', 'config'])
+  assert.deepEqual(
+    logLines.filter(e => e.event === 'config').map(e => [e.config.reasoningEffort, e.debugLogPath ?? null]),
+    [['low', debugLogPath], [null, null]],
+  )
+  assert.equal(logLines[1].llmCall, true)
+  assert.equal(logLines[1].route, 'deepseek/deepseek-chat')
+  assert.equal(logLines[1].suggestion, '检查配置保存结果')
+  await rm(debugLogPath, { force: true })
 
   for (const c of effects.splice(0)) c()
   assert.equal(routes.has(CONFIG_ROUTE_PATH), false)

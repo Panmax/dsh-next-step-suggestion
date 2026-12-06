@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { dirname, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
@@ -1262,7 +1264,7 @@ test('P1 #2 (plugins.bundle.config UI): BundleConfigCard loads catalog, pins cus
       if (key === 'configEditor') {
         return {
           async edit(_entry, change) {
-            savedConfigRecord = change(savedConfigRecord ?? {}, { maxInputBytes: 6000, maxOutputTokens: 4096, timeoutMs: 30000 })
+            savedConfigRecord = change(savedConfigRecord ?? {}, { maxInputBytes: 6000, maxOutputTokens: 1024, timeoutMs: 12000 })
           },
         }
       }
@@ -1289,6 +1291,12 @@ test('P1 #2 (plugins.bundle.config UI): BundleConfigCard loads catalog, pins cus
       },
     },
   }
+
+  // Keep the debug log (enabled from the UI below) inside a throwaway $DSH_HOME.
+  const debugHome = await mkdtemp(join(tmpdir(), 'nss-accept-'))
+  const previousDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = debugHome
+  const debugLogPath = join(debugHome, 'next-step-suggestion.debug.jsonl')
 
   applyHostPlugin(hostCtx, {})
 
@@ -1385,7 +1393,29 @@ test('P1 #2 (plugins.bundle.config UI): BundleConfigCard loads catalog, pins cus
     const timeoutInput = findVNode(tree, n => n.props?.['data-nss-cfg-timeout'] === '')
     timeoutInput.props.onChange({ target: { value: '12000' } })
 
+    // Reasoning effort with whitespace is rejected inline; a valid token enables Save again.
+    const effortInput = findVNode(tree, n => n.props?.['data-nss-cfg-effort'] === '')
+    assert.ok(effortInput)
+    assert.equal(effortInput.props.value, '')
+    effortInput.props.onChange({ target: { value: 'very high' } })
     tree = mockReact.render(registeredBundleConfig, { view: 'page' }, null)
+    assert.equal(findVNode(tree, n => n.props?.['data-nss-cfg-save'] === '').props.disabled, true)
+    const effortAlert = findVNode(tree, n => n.props?.role === 'alert')
+    assert.ok(effortAlert)
+    findVNode(tree, n => n.props?.['data-nss-cfg-effort'] === '').props.onChange({ target: { value: ' low ' } })
+
+    // Debug log off by default: no path input rendered; checking it reveals the path input (empty = default file).
+    const debugCheckbox = findVNode(tree, n => n.props?.['data-nss-cfg-debug-log'] === '')
+    assert.ok(debugCheckbox)
+    assert.equal(debugCheckbox.props.checked, false)
+    assert.equal(findVNode(tree, n => n.props?.['data-nss-cfg-debug-log-path'] === ''), null)
+    debugCheckbox.props.onChange({ target: { checked: true } })
+
+    tree = mockReact.render(registeredBundleConfig, { view: 'page' }, null)
+    const debugPathInput = findVNode(tree, n => n.props?.['data-nss-cfg-debug-log-path'] === '')
+    assert.ok(debugPathInput)
+    assert.equal(debugPathInput.props.value, '')
+    assert.equal(debugPathInput.props.placeholder, debugLogPath)
     const saveBtnReady = findVNode(tree, n => n.props?.['data-nss-cfg-save'] === '')
     assert.equal(saveBtnReady.props.disabled, false)
 
@@ -1408,33 +1438,49 @@ test('P1 #2 (plugins.bundle.config UI): BundleConfigCard loads catalog, pins cus
 
     assert.deepEqual(savedConfigRecord, {
       maxInputBytes: 6000,
-      maxOutputTokens: 4096,
+      maxOutputTokens: 1024,
       timeoutMs: 12000,
       provider: 'deepseek',
       model: 'deepseek-flash',
+      reasoningEffort: 'low',
+      debugLog: true,
     })
     // Save button becomes disabled again once baseline matches saved draft.
     assert.equal(findVNode(tree, n => n.props?.['data-nss-cfg-save'] === '').props.disabled, true)
+    const toggle = findVNode(tree, n => n.props?.['data-nss-cfg-adv-toggle'] === '')
+    assert.match(toggle.children[0], /low\)/u)
 
     // 4. Click Reset to defaults -> Save -> clears custom provider/model back to defaults!
     const resetBtn = findVNode(tree, n => n.props?.['data-nss-cfg-reset'] === '')
     assert.equal(resetBtn.props.disabled, false)
     resetBtn.props.onClick()
     tree = mockReact.render(registeredBundleConfig, { view: 'page' }, null)
+    assert.equal(findVNode(tree, n => n.props?.['data-nss-cfg-effort'] === '').props.value, '')
+    assert.equal(findVNode(tree, n => n.props?.['data-nss-cfg-debug-log'] === '').props.checked, false)
     findVNode(tree, n => n.props?.['data-nss-cfg-save'] === '').props.onClick()
     await flushMicrotasks()
     await flushMicrotasks()
 
     assert.deepEqual(savedConfigRecord, {
       maxInputBytes: 6000,
-      maxOutputTokens: 4096,
-      timeoutMs: 30000,
+      maxOutputTokens: 1024,
+      timeoutMs: 12000,
     })
+
+    // The debug log recorded the enabling config change and the final disabling marker, then stopped.
+    const logEvents = (await readFile(debugLogPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(
+      logEvents.map(e => [e.event, e.config.reasoningEffort, e.config.debugLog, e.debugLogPath ?? null]),
+      [['config', 'low', debugLogPath, debugLogPath], ['config', null, null, null]],
+    )
 
     mockReact.unmount()
     for (const c of clientCleanups) c()
     for (const c of hostEffects) c()
   } finally {
     await new Promise(resolveClose => server.close(resolveClose))
+    if (previousDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousDshHome
+    await rm(debugHome, { recursive: true, force: true })
   }
 })

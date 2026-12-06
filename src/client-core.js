@@ -24,11 +24,20 @@ const CONFIG_STRINGS_EN = {
   'cfg.providerPlaceholder': 'Enter provider ID (e.g. deepseek)',
   'cfg.model': 'Model',
   'cfg.modelCustomOption': 'Custom model ID…',
-  'cfg.modelPlaceholder': 'Enter model ID (e.g. deepseek-chat)',
+  'cfg.modelPlaceholder': 'Enter model ID (e.g. deepseek-flash)',
   'cfg.advancedToggle': 'Advanced limits',
   'cfg.timeoutMs': 'Timeout (ms)',
   'cfg.maxInputBytes': 'Max input (UTF-8 bytes)',
   'cfg.maxOutputTokens': 'Max output tokens',
+  'cfg.reasoningEffort': 'Reasoning effort',
+  'cfg.reasoningEffortAuto': 'auto',
+  'cfg.reasoningEffortPlaceholder': 'auto (e.g. low)',
+  'cfg.reasoningEffortHint': 'Leave empty to use the lowest effort the model declares. A value is used only when the model declares it; otherwise it falls back to the lowest.',
+  'cfg.debugLog': 'Write debug log (JSONL)',
+  'cfg.debugLogPath': 'Debug log file path',
+  'cfg.debugLogHint': 'One line per suggestion request: timing, effort, outcome, errors, and the model output (never the prompt). Leave the path empty to use the default location.',
+  'cfg.invalidEffort': 'Reasoning effort must be a single token without spaces (e.g. low, medium, high, max).',
+  'cfg.invalidDebugLogPath': 'Debug log path must not contain whitespace.',
   'cfg.reset': 'Reset to defaults',
   'cfg.save': 'Save',
   'cfg.saving': 'Saving…',
@@ -48,16 +57,25 @@ const CONFIG_STRINGS_ZH = {
   'cfg.routeSession': '跟随当前会话模型（默认）',
   'cfg.routeSessionHint': '自动使用当前前台对话所选的模型。',
   'cfg.routeCustom': '指定固定轻量模型',
-  'cfg.routeCustomHint': '将后台建议生成固定路由至低延迟、低成本模型（如 Flash / deepseek-chat）。',
+  'cfg.routeCustomHint': '将后台建议生成固定路由至低延迟、低成本模型（如 Flash / deepseek-flash）。',
   'cfg.provider': '模型提供商（Provider）',
   'cfg.providerPlaceholder': '输入提供商 ID（如 deepseek）',
   'cfg.model': '模型（Model）',
   'cfg.modelCustomOption': '自定义模型 ID…',
-  'cfg.modelPlaceholder': '输入模型 ID（如 deepseek-chat）',
+  'cfg.modelPlaceholder': '输入模型 ID（如 deepseek-flash）',
   'cfg.advancedToggle': '高级限额参数',
   'cfg.timeoutMs': '请求超时（毫秒）',
   'cfg.maxInputBytes': '最大输入摘要（UTF-8 字节）',
   'cfg.maxOutputTokens': '最大输出 Token 上限',
+  'cfg.reasoningEffort': '推理档位（reasoning effort）',
+  'cfg.reasoningEffortAuto': '自动',
+  'cfg.reasoningEffortPlaceholder': '自动（如 low）',
+  'cfg.reasoningEffortHint': '留空则取模型声明的最低档位；填写的值仅在模型声明了该档位时生效，否则回退到最低档。',
+  'cfg.debugLog': '写入调试日志（JSONL）',
+  'cfg.debugLogPath': '调试日志文件路径',
+  'cfg.debugLogHint': '每次建议请求写一行：耗时、档位、结果、错误与模型输出（不含提示词）。路径留空则使用默认位置。',
+  'cfg.invalidEffort': '推理档位必须是不含空格的单个标识（如 low、medium、high、max）。',
+  'cfg.invalidDebugLogPath': '调试日志路径不能包含空白字符。',
   'cfg.reset': '恢复默认',
   'cfg.save': '保存配置',
   'cfg.saving': '保存中…',
@@ -284,6 +302,26 @@ export const SUGGESTION_CSS = `
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
+}
+.dsh-nss-cfg-field-wide {
+  grid-column: 1 / -1;
+}
+.dsh-nss-cfg-field .dsh-nss-cfg-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-nss-cfg-field .dsh-nss-cfg-check input {
+  margin: 0;
+  accent-color: var(--dsw-alias-state-business-primary);
+}
+.dsh-nss-cfg-field .dsh-nss-cfg-check:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 .dsh-nss-cfg-control {
   box-sizing: border-box;

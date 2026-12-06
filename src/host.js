@@ -2,23 +2,43 @@
  * Host-side suggestion coordinator and authenticated HTTP route handler.
  */
 
+import { appendFile, mkdir } from 'node:fs/promises'
+import os from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+
 import { extractTurnContext, parseSuggestionOutput, SUGGESTION_SYSTEM_PROMPT } from './context.js'
 
 export const SUGGEST_ROUTE_PATH = '/api/next-step-suggestion/suggest'
 export const CONFIG_ROUTE_PATH = '/api/next-step-suggestion/config'
 
 const DEFAULT_MAX_INPUT_BYTES = 6000
-const DEFAULT_MAX_OUTPUT_TOKENS = 4096
-const DEFAULT_TIMEOUT_MS = 30000
+// Reasoning tokens share `maxTokens` on thinking models; a 12 s deadline and 1024-token ceiling cut
+// runaway reasoning that would otherwise block the composer for 20-30 s before yielding <= 120 chars.
+const DEFAULT_MAX_OUTPUT_TOKENS = 1024
+const DEFAULT_TIMEOUT_MS = 12000
 const MAX_TIMEOUT_MS = 300_000
 const MAX_SETTLED_ENTRIES = 200
 const MAX_REQUEST_BODY_BYTES = 16 * 1024
 const CATALOG_PROVIDER_TIMEOUT_MS = 3000
+export const DEFAULT_DEBUG_LOG_FILENAME = 'next-step-suggestion.debug.jsonl'
+const MAX_DEBUG_RAW_CHARS = 2000
+const MAX_REASONING_EFFORT_LENGTH = 64
+/** Raw model output that is just the `NONE` sentinel (optionally punctuated), not a filtered suggestion. */
+const NONE_OUTPUT_RE = /^\s*none\b/iu
+
+/**
+ * Reasoning effort ids from least to greatest. DSH adapters declare efforts "from least to greatest",
+ * but routing groups may declare a single expensive effort (e.g. only `max`), so the first declared
+ * entry is not necessarily cheap. Unknown ids rank after these and keep declaration order.
+ */
+export const REASONING_EFFORT_ORDER = Object.freeze(['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 export const DEFAULT_HOST_CONFIG = Object.freeze({
   maxInputBytes: DEFAULT_MAX_INPUT_BYTES,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   timeoutMs: DEFAULT_TIMEOUT_MS,
+  reasoningEffort: null,
+  debugLog: false,
 })
 
 const CONFIG_KEYS = new Set([
@@ -27,7 +47,65 @@ const CONFIG_KEYS = new Set([
   'timeoutMs',
   'provider',
   'model',
+  'reasoningEffort',
+  'debugLog',
 ])
+
+/** Expand a leading `~` / `~/` against the OS home directory (mirrors dsh-home-paths). */
+function expandHomePath(p) {
+  if (p === '~') return os.homedir()
+  if (p.startsWith('~/') || p.startsWith('~\\')) return join(os.homedir(), p.slice(2))
+  return p
+}
+
+/** Resolve the DSH home root: explicit `$DSH_HOME`, else `~/.dsh`. */
+function resolveDshHome() {
+  const env = process.env.DSH_HOME
+  if (typeof env === 'string' && env.trim() !== '') return resolve(expandHomePath(env.trim()))
+  return join(os.homedir(), '.dsh')
+}
+
+/** Default debug log location: `<DSH home>/next-step-suggestion.debug.jsonl`. */
+export function defaultDebugLogPath() {
+  return join(resolveDshHome(), DEFAULT_DEBUG_LOG_FILENAME)
+}
+
+/**
+ * Resolve a user-provided debug log path. `~` expands against the OS home; relative paths resolve
+ * against the DSH home so the location does not depend on the server's working directory.
+ * @param {string} raw
+ */
+export function resolveDebugLogPath(raw) {
+  const expanded = expandHomePath(raw.trim())
+  return isAbsolute(expanded) ? resolve(expanded) : join(resolveDshHome(), expanded)
+}
+
+function reasoningEffortRank(id) {
+  const idx = REASONING_EFFORT_ORDER.indexOf(id)
+  return idx === -1 ? REASONING_EFFORT_ORDER.length : idx
+}
+
+/**
+ * Pick the reasoning effort for one suggestion call.
+ * An explicitly configured effort wins when the model declares it (DSH rejects undeclared efforts before
+ * provider I/O, so an unsupported value falls back instead of failing every call); otherwise the least
+ * declared effort wins by `REASONING_EFFORT_ORDER` rank, then by declaration order.
+ * @param {unknown} efforts - `modelInfo.reasoning.efforts` ({ id }[])
+ * @param {string | null | undefined} explicit
+ * @returns {string | undefined}
+ */
+export function selectReasoningEffort(efforts, explicit) {
+  const ids = (Array.isArray(efforts) ? efforts : [])
+    .map(e => (typeof e?.id === 'string' && e.id !== '' ? e.id : null))
+    .filter(id => id !== null)
+  if (ids.length === 0) return undefined
+  if (explicit !== undefined && explicit !== null && ids.includes(explicit)) return explicit
+  let best = ids[0]
+  for (const id of ids) {
+    if (reasoningEffortRank(id) < reasoningEffortRank(best)) best = id
+  }
+  return best
+}
 
 /**
  * Validate and resolve plugin configuration with explicit defaults and strict key whitelist.
@@ -68,10 +146,36 @@ export function resolveHostConfig(raw = {}) {
     throw new Error('dsh-next-step-suggestion: provider and model must be non-empty strings')
   }
 
+  // Optional explicit reasoning effort; must be a single whitespace-free token (validated against the
+  // model's declared efforts at call time, so it survives model switches without breaking suggestions).
+  const rawEffort = raw.reasoningEffort
+  if (rawEffort !== undefined && rawEffort !== null && typeof rawEffort !== 'string') {
+    throw new Error('dsh-next-step-suggestion: reasoningEffort must be a string')
+  }
+  const reasoningEffort = typeof rawEffort === 'string' ? rawEffort.trim() : ''
+  if (reasoningEffort.length > MAX_REASONING_EFFORT_LENGTH || /\s/u.test(reasoningEffort)) {
+    throw new Error('dsh-next-step-suggestion: reasoningEffort must be a single token without whitespace')
+  }
+
+  // Optional local JSONL debug log: `true` uses the default path under the DSH home, a string is a file path.
+  const rawDebugLog = raw.debugLog
+  let debugLog = null
+  if (rawDebugLog !== undefined && rawDebugLog !== null && rawDebugLog !== false) {
+    if (rawDebugLog === true) {
+      debugLog = defaultDebugLogPath()
+    } else if (typeof rawDebugLog === 'string' && rawDebugLog.trim() !== '') {
+      debugLog = resolveDebugLogPath(rawDebugLog)
+    } else {
+      throw new Error('dsh-next-step-suggestion: debugLog must be a boolean or a non-empty file path')
+    }
+  }
+
   return Object.freeze({
     maxInputBytes,
     maxOutputTokens,
     timeoutMs,
+    reasoningEffort: reasoningEffort === '' ? null : reasoningEffort,
+    debugLog,
     ...(hasProvider ? { provider: raw.provider.trim(), model: raw.model.trim() } : {}),
   })
 }
@@ -199,15 +303,55 @@ function checkAgentIdle(ctx, agent) {
 }
 
 /**
+ * Best-effort append-only JSONL sink for the optional debug log. Writes are serialized so concurrent
+ * sessions never interleave partial lines; I/O errors are swallowed (debugging must never break the
+ * composer) but counted for `stats()`.
+ * @param {string} filePath
+ */
+function createDebugLogSink(filePath) {
+  let chain = Promise.resolve()
+  let ensuredDir = false
+  let writeErrors = 0
+  return {
+    filePath,
+    get writeErrors() {
+      return writeErrors
+    },
+    /** @param {Record<string, unknown>} entry */
+    write(entry) {
+      const line = `${JSON.stringify(entry)}\n`
+      chain = chain
+        .then(async () => {
+          if (!ensuredDir) {
+            await mkdir(dirname(filePath), { recursive: true })
+            ensuredDir = true
+          }
+          await appendFile(filePath, line, 'utf8')
+        })
+        .catch(() => {
+          writeErrors += 1
+        })
+      return chain
+    },
+  }
+}
+
+function describeError(err) {
+  const message = err instanceof Error ? err.message : String(err ?? '')
+  return message.slice(0, 300)
+}
+
+/**
  * Execute a single tool-free, non-logged LLM stream for suggestion text.
  * @param {any} llm
  * @param {{ provider: string, model: string }} route
  * @param {string} promptInput
  * @param {ReturnType<typeof resolveHostConfig>} config
  * @param {AbortSignal} signal
- * @returns {Promise<string | null>}
+ * @param {Record<string, any>} details - Mutated with per-call diagnostics for the debug log.
+ * @returns {Promise<{ suggestion: string | null, reason: string | null }>}
  */
-async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
+async function runSuggestionLlmCall(llm, route, promptInput, config, signal, details) {
   signal.throwIfAborted()
 
   const prepared = typeof llm.prepareCall === 'function'
@@ -219,18 +363,25 @@ async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
         },
         signal,
         (controls, modelInfo) => {
-          const leastEffort = modelInfo?.reasoning?.efforts?.[0]?.id
-          return leastEffort === undefined ? controls : { ...controls, reasoningEffort: leastEffort }
+          const picked = selectReasoningEffort(modelInfo?.reasoning?.efforts, config.reasoningEffort)
+          details.effort = picked ?? null
+          details.effortFallback = config.reasoningEffort !== null && picked !== config.reasoningEffort
+          return picked === undefined ? controls : { ...controls, reasoningEffort: picked }
         },
       )
-    : {
-        config: {
-          provider: route.provider,
-          model: route.model,
-          maxTokens: config.maxOutputTokens,
-        },
-        stream: options => llm.stream(options),
-      }
+    : (() => {
+        // Adapters without prepareCall expose no model metadata: honour an explicit effort verbatim.
+        details.effort = config.reasoningEffort
+        return {
+          config: {
+            provider: route.provider,
+            model: route.model,
+            maxTokens: config.maxOutputTokens,
+            ...(config.reasoningEffort !== null ? { reasoningEffort: config.reasoningEffort } : {}),
+          },
+          stream: options => llm.stream(options),
+        }
+      })()
 
   signal.throwIfAborted()
 
@@ -255,10 +406,10 @@ async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
     if (!chunk || typeof chunk !== 'object') continue
     switch (chunk.type) {
       case 'block-start':
-        if (chunk.blockType === 'tool-call') return null
+        if (chunk.blockType === 'tool-call') return { suggestion: null, reason: 'tool-call' }
         break
       case 'tool-call-delta':
-        return null
+        return { suggestion: null, reason: 'tool-call' }
       case 'text-delta':
         if (typeof chunk.text === 'string') {
           const idx = typeof chunk.index === 'number' ? chunk.index : 0
@@ -266,7 +417,7 @@ async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
         }
         break
       case 'block-end':
-        if (chunk.block?.type === 'tool-call') return null
+        if (chunk.block?.type === 'tool-call') return { suggestion: null, reason: 'tool-call' }
         if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
           blockEndTexts.push(chunk.block.text)
         }
@@ -279,13 +430,20 @@ async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
     }
   }
 
-  if (finishKind !== 'stop') return null
+  details.finish = finishKind
+  if (finishKind !== 'stop') return { suggestion: null, reason: `finish-${finishKind}` }
 
   const assembled = deltaByBlock.size > 0
     ? [...deltaByBlock.entries()].sort((a, b) => a[0] - b[0]).map(([, text]) => text).join('')
     : blockEndTexts.join('')
 
-  return parseSuggestionOutput(assembled)
+  const suggestion = parseSuggestionOutput(assembled)
+  if (suggestion === null) {
+    // Keep the rejected raw output (clipped) so filter false-positives can be told apart from `NONE`.
+    details.raw = assembled.slice(0, MAX_DEBUG_RAW_CHARS)
+    return { suggestion: null, reason: NONE_OUTPUT_RE.test(assembled) ? 'none' : 'rejected-output' }
+  }
+  return { suggestion, reason: null }
 }
 
 /**
@@ -295,9 +453,11 @@ async function runSuggestionLlmCall(llm, route, promptInput, config, signal) {
  */
 export function createSuggestionCoordinator(ctx, rawConfig = {}) {
   let config = resolveHostConfig(rawConfig)
+  /** @type {ReturnType<typeof createDebugLogSink> | null} */
+  let debugLog = config.debugLog !== null ? createDebugLogSink(config.debugLog) : null
   /** @type {Map<string, { sessionId: string, turn: number, suggestion: string | null }>} */
   const settled = new Map()
-  /** @type {Map<string, { sessionId: string, turn: number, abortController: AbortController, invalidated: boolean, promise: Promise<{ status: string, turn: number | null, suggestion: string | null, reason?: string }> }>} */
+  /** @type {Map<string, { sessionId: string, turn: number, abortController: AbortController, invalidated: boolean, timedOut: boolean, promise: Promise<{ status: string, turn: number | null, suggestion: string | null, reason?: string }> }>} */
   const inflight = new Map()
   /** @type {Map<string, number>} Latest turn observed completing live per session (enables background-turn backfill without firing on cold historical sessions). */
   const liveCompletedTurns = new Map()
@@ -365,6 +525,34 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
    * @param {{ requireLiveCompletion?: boolean }} [options]
    */
   async function suggest(sessionId, expectedTurn, options = {}) {
+    const startedAt = Date.now()
+    /** Per-request diagnostics for the optional debug log (never part of the HTTP outcome). */
+    const details = {}
+    const outcome = await suggestInner(sessionId, expectedTurn, options, details)
+    if (debugLog !== null && typeof sessionId === 'string' && sessionId.trim() !== '') {
+      await debugLog.write({
+        event: 'suggest',
+        t: new Date(startedAt).toISOString(), // request start, same semantics as the gateway ledger
+        sessionId,
+        turn: outcome.turn ?? null,
+        status: outcome.status,
+        reason: outcome.reason ?? details.reason ?? null,
+        ms: Date.now() - startedAt,
+        llmCall: details.llmCall === true,
+        ...(details.route !== undefined ? { route: details.route } : {}),
+        ...(details.effort !== undefined ? { effort: details.effort } : {}),
+        ...(details.effortFallback === true ? { effortFallback: true } : {}),
+        ...(details.promptBytes !== undefined ? { promptBytes: details.promptBytes } : {}),
+        ...(details.finish !== undefined ? { finish: details.finish } : {}),
+        ...(details.error !== undefined ? { error: details.error } : {}),
+        ...(details.raw !== undefined ? { raw: details.raw } : {}),
+        ...(outcome.suggestion !== null ? { suggestion: outcome.suggestion } : {}),
+      })
+    }
+    return outcome
+  }
+
+  async function suggestInner(sessionId, expectedTurn, options, details) {
     if (disposed || typeof sessionId !== 'string' || sessionId.trim() === '') {
       return { status: 'ineligible', turn: null, suggestion: null, reason: 'invalid-session' }
     }
@@ -420,33 +608,44 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
     }
 
     const abortController = new AbortController()
-    /** @type {{ sessionId: string, turn: number, abortController: AbortController, invalidated: boolean, promise: any }} */
+    /** @type {{ sessionId: string, turn: number, abortController: AbortController, invalidated: boolean, timedOut: boolean, promise: any }} */
     const record = {
       sessionId,
       turn,
       abortController,
       invalidated: false,
+      timedOut: false,
       promise: null,
     }
+    details.llmCall = true
+    details.route = `${route.provider}/${route.model}`
+    details.promptBytes = Buffer.byteLength(promptInput, 'utf8')
 
     const timer = setTimeout(() => {
+      record.timedOut = true
       abortController.abort(new Error('SUGGESTION_TIMEOUT'))
     }, config.timeoutMs)
     timer.unref?.()
 
     record.promise = (async () => {
-      let suggestion = null
+      let result = { suggestion: null, reason: 'error' }
       try {
-        suggestion = await runSuggestionLlmCall(llm, route, promptInput, config, abortController.signal)
-      } catch {
+        result = await runSuggestionLlmCall(llm, route, promptInput, config, abortController.signal, details)
+      } catch (err) {
         // Swallows LLM timeout, abort, or provider failure: suggestion generation must never fail the composer.
-        suggestion = null
+        result = {
+          suggestion: null,
+          reason: record.timedOut ? 'timeout' : (record.invalidated ? 'aborted' : 'error'),
+        }
+        details.error = describeError(err)
       } finally {
         clearTimeout(timer)
         if (inflight.get(cacheKey) === record) {
           inflight.delete(cacheKey)
         }
       }
+      const suggestion = result.suggestion
+      details.reason = result.reason
 
       if (disposed || record.invalidated) {
         return { status: 'stale', turn, suggestion: null, reason: 'invalidated' }
@@ -480,16 +679,34 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
     return await record.promise
   }
 
-  function updateConfig(nextConfig) {
+  async function updateConfig(nextConfig) {
     const resolved = resolveHostConfig(nextConfig)
+    const previousLogPath = config.debugLog
+    const sinkBefore = debugLog
     config = resolved
     settled.clear()
+    if (resolved.debugLog !== previousLogPath) {
+      debugLog = resolved.debugLog !== null ? createDebugLogSink(resolved.debugLog) : null
+    }
+    const event = { event: 'config', t: new Date().toISOString(), config: serializeResolvedConfig(resolved) }
+    if (resolved.debugLog === previousLogPath) {
+      if (debugLog !== null) await debugLog.write(event)
+    } else {
+      // Route the transition line to the sink that is still active after the switch, so disabling
+      // logging leaves a final marker in the outgoing file and enabling it starts the new one.
+      const target = debugLog ?? sinkBefore
+      if (target !== null) await target.write({ ...event, debugLogPath: resolved.debugLog ?? null })
+    }
     return resolved
   }
 
   return {
     get config() {
       return config
+    },
+    /** Absolute path of the active debug log, or null when logging is disabled. */
+    get debugLogPath() {
+      return config.debugLog
     },
     updateConfig,
     suggest,
@@ -499,7 +716,13 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
     purgeSession,
     dispose,
     /** Read-only inspection counts for tests. */
-    stats: () => ({ settled: settled.size, inflight: inflight.size, liveCompleted: liveCompletedTurns.size, disposed }),
+    stats: () => ({
+      settled: settled.size,
+      inflight: inflight.size,
+      liveCompleted: liveCompletedTurns.size,
+      disposed,
+      debugLogErrors: debugLog?.writeErrors ?? 0,
+    }),
   }
 }
 
@@ -648,6 +871,8 @@ function serializeResolvedConfig(resolved) {
     timeoutMs: resolved.timeoutMs,
     provider: resolved.provider ?? null,
     model: resolved.model ?? null,
+    reasoningEffort: resolved.reasoningEffort ?? null,
+    debugLog: resolved.debugLog ?? null,
   }
 }
 
@@ -689,6 +914,7 @@ export function createConfigRouteHandler(ctx, coordinator) {
         config: serializeResolvedConfig(coordinator.config),
         defaults: DEFAULT_HOST_CONFIG,
         maxTimeoutMs: MAX_TIMEOUT_MS,
+        debugLogDefaultPath: defaultDebugLogPath(),
         editable,
         providers,
         defaultRoute,
@@ -725,7 +951,8 @@ export function createConfigRouteHandler(ctx, coordinator) {
     const rawBody = bodyResult.value
     const candidate = {}
     for (const [k, v] of Object.entries(rawBody)) {
-      if ((k === 'provider' || k === 'model') && v === null) continue
+      // `null` clears optional keys (route, effort, debug log) so the UI can reset without sending defaults.
+      if ((k === 'provider' || k === 'model' || k === 'reasoningEffort') && v === null) continue
       candidate[k] = v
     }
 
@@ -750,12 +977,17 @@ export function createConfigRouteHandler(ctx, coordinator) {
       return
     }
 
+    // Persist optional keys only when set, preserving the user's spelling (`true` / `~/...`) rather than the resolved path.
     const persistedRaw = {
       maxInputBytes: resolved.maxInputBytes,
       maxOutputTokens: resolved.maxOutputTokens,
       timeoutMs: resolved.timeoutMs,
       ...(resolved.provider !== undefined && resolved.model !== undefined
         ? { provider: resolved.provider, model: resolved.model }
+        : {}),
+      ...(resolved.reasoningEffort !== null ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      ...(resolved.debugLog !== null
+        ? { debugLog: typeof rawBody.debugLog === 'string' ? rawBody.debugLog.trim() : true }
         : {}),
     }
 
@@ -769,7 +1001,7 @@ export function createConfigRouteHandler(ctx, coordinator) {
       return
     }
 
-    coordinator.updateConfig(persistedRaw)
+    await coordinator.updateConfig(persistedRaw)
     sendJson(res, 200, {
       ok: true,
       config: serializeResolvedConfig(resolved),

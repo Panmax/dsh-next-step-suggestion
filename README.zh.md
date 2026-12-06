@@ -55,7 +55,7 @@ dsh plugin --profile web remove dsh-next-step-suggestion
 
 ## 配置项
 
-可直接在侧栏 **插件 → 下一步建议** 详情页的可视化配置卡片中切换「跟随当前会话模型」或指定固定的轻量模型（支持下拉选择目录模型或填入自定义模型 ID，并可展开调整高级限额），也可在 `cordis.patch.yml` 中配置 `next-step-suggestion`：
+可直接在侧栏 **插件 → 下一步建议** 详情页的可视化配置卡片中切换「跟随当前会话模型」或指定固定的轻量模型（支持下拉选择目录模型或填入自定义模型 ID，并可展开调整高级限额、推理档位与调试日志），也可在 `cordis.patch.yml` 中配置 `next-step-suggestion`：
 
 ```yaml
 - insert:
@@ -63,8 +63,10 @@ dsh plugin --profile web remove dsh-next-step-suggestion
       name: 'dsh-next-step-suggestion'
       config:
         maxInputBytes: 6000
-        maxOutputTokens: 4096
-        timeoutMs: 30000
+        maxOutputTokens: 1024
+        timeoutMs: 12000
+        # reasoningEffort: low      # 可选；留空 = 模型声明的最低档位
+        # debugLog: true            # 可选；true = 默认文件，也可填绝对路径
         # 可选：显式指定用于生成建议的模型路由（默认跟随当前会话模型）
         # provider: deepseek
         # model: deepseek-flash
@@ -73,14 +75,27 @@ dsh plugin --profile web remove dsh-next-step-suggestion
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `maxInputBytes` | `6000` | 传给辅助建议请求的近期回合摘要最大 UTF-8 字节数。 |
-| `maxOutputTokens` | `4096` | 单次建议生成的最大输出 token 上限（兼容不可关闭思考过程的推理模型）。 |
-| `timeoutMs` | `30000` | 单次后台建议请求的超时时间（毫秒）。 |
+| `maxOutputTokens` | `1024` | 单次建议生成的最大输出 token 上限（含推理 token）。建议正文只需约 20 个可见 token；推理超出上限的调用会被丢弃，而不是阻塞输入框。 |
+| `timeoutMs` | `12000` | 单次后台建议请求的超时时间（毫秒）。 |
+| `reasoningEffort` | 不设置 | 可选的显式档位 ID（如 `low`）。仅当模型声明了该档位时生效，否则回退到模型声明的最低档位。留空 = 最低档位（按 `none < off < minimal < low < medium < high < xhigh < max` 的顺序比较，而不是按声明顺序取第一个）。 |
+| `debugLog` | `false` | `true` 时每次建议请求向 `$DSH_HOME/next-step-suggestion.debug.jsonl`（默认 `~/.dsh/`）追加一行 JSON；填字符串则写入指定文件（相对路径基于 `$DSH_HOME`）。每行记录耗时、档位、结果、错误与模型输出，**不包含提示词**。 |
 | `provider` | 跟随当前会话模型 | 可选模型提供商 ID（须与 `model` 成对配置）。 |
 | `model` | 跟随当前会话模型 | 可选模型 ID（须与 `provider` 成对配置）。 |
 
+### 调试日志
+
+开启 `debugLog: true` 后，每次 `/suggest` 请求写一行，例如：
+
+```json
+{"event":"suggest","sessionId":"…","turn":7,"status":"ready","reason":null,"ms":2831,"llmCall":true,"route":"deepseek/deepseek-flash","effort":"low","effortFallback":false,"promptBytes":1238,"finish":"stop","suggestion":"跑一遍回归测试并提交"}
+{"event":"suggest","sessionId":"…","turn":8,"status":"none","reason":"timeout","ms":12000,"llmCall":true,"route":"…","effort":"low","error":"SUGGESTION_TIMEOUT"}
+```
+
+`status` 为 `ready | none | ineligible`；`none` 的 `reason` 为 `none`（模型回答 NONE）、`rejected-output`、`timeout`、`aborted`、`error`、`tool-call` 或 `finish-<kind>`；`ineligible` 的 reason 是空闲检查原因（`agent-running`、`subagent-running` 等）。未到达 LLM 的请求 `llmCall: false`。配置变更记录为 `{"event":"config",…}`。日志写入失败绝不影响建议生成，只计入插件 `stats().debugLogErrors`。
+
 ## 架构与复用扩展点
 
-- **Host 端（`index.js`、`src/host.js`、`src/context.js`）** —— 基于 `ctx.webServer.register` 注册 `POST /api/next-step-suggestion/suggest` 并复用 `ctx.connection.requestRejection` 同源鉴权；通过 `ctx.agents` 与 `session.snapshotEvents()` 校验空闲状态及 `turn/end`（`completed`），按 `(sessionId, turn)` 幂等单飞调用 `ctx.llm.prepareCall`（自动选取最低 `reasoningEffort`、零工具定义），并在 `agent/status`（`running`）与 `session/disposed` 时自动取消过期请求。
+- **Host 端（`index.js`、`src/host.js`、`src/context.js`）** —— 基于 `ctx.webServer.register` 注册 `POST /api/next-step-suggestion/suggest` 并复用 `ctx.connection.requestRejection` 同源鉴权；通过 `ctx.agents` 与 `session.snapshotEvents()` 校验空闲状态及 `turn/end`（`completed`），按 `(sessionId, turn)` 幂等单飞调用 `ctx.llm.prepareCall`（按档位顺序选取模型声明的最低 `reasoningEffort`，或采用已配置且被模型声明的档位；零工具定义），并在 `agent/status`（`running`）与 `session/disposed` 时自动取消过期请求；可选写入 JSONL 调试日志。
 - **Client 端（`client.js`、`src/client-core.js`、`src/client-entry.js`）** —— 挂载至 `conversation.input.overlay` Slot，订阅 `useSession`、`useInput`、`useProjection('turnOutline' | 'conversationContinuation')`、`ctx.inputTriggers` 与 `ctx.commandUi`；全量使用 `--dsw-*` 宿主主题 Token 适配亮暗色模式，并在 `[data-composer-card]` 冒泡阶段执行按键仲裁以让位于 Lexical `COMMAND_PRIORITY_CRITICAL` 处理器。
 
 ## 本地开发与测试

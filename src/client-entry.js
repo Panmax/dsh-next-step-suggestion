@@ -568,8 +568,9 @@ export function createClientPlugin(React, options = {}) {
         const [loadError, setLoadError] = React.useState('')
         const [reloadSeq, setReloadSeq] = React.useState(0)
         const [editable, setEditable] = React.useState(true)
-        const [defaults, setDefaults] = React.useState({ maxInputBytes: 6000, maxOutputTokens: 4096, timeoutMs: 30000 })
+        const [defaults, setDefaults] = React.useState({ maxInputBytes: 6000, maxOutputTokens: 1024, timeoutMs: 12000 })
         const [maxTimeoutMs, setMaxTimeoutMs] = React.useState(300000)
+        const [debugLogDefaultPath, setDebugLogDefaultPath] = React.useState('')
         const [providers, setProviders] = React.useState([])
         const [baseline, setBaseline] = React.useState(null)
         const [draft, setDraft] = React.useState({
@@ -578,8 +579,11 @@ export function createClientPlugin(React, options = {}) {
           model: '',
           useCustomModel: false,
           maxInputBytes: '6000',
-          maxOutputTokens: '4096',
-          timeoutMs: '30000',
+          maxOutputTokens: '1024',
+          timeoutMs: '12000',
+          reasoningEffort: '',
+          debugLog: false,
+          debugLogPath: '',
         })
         const [advancedOpen, setAdvancedOpen] = React.useState(false)
         const [saving, setSaving] = React.useState(false)
@@ -596,8 +600,8 @@ export function createClientPlugin(React, options = {}) {
               const cfg = data.config ?? {}
               const defs = {
                 maxInputBytes: data.defaults?.maxInputBytes ?? 6000,
-                maxOutputTokens: data.defaults?.maxOutputTokens ?? 4096,
-                timeoutMs: data.defaults?.timeoutMs ?? 30000,
+                maxOutputTokens: data.defaults?.maxOutputTokens ?? 1024,
+                timeoutMs: data.defaults?.timeoutMs ?? 12000,
               }
               const provs = Array.isArray(data.providers) ? data.providers : []
               const hasPinned = typeof cfg.provider === 'string' && cfg.provider !== ''
@@ -617,9 +621,13 @@ export function createClientPlugin(React, options = {}) {
               const resolvedInputBytes = cfg.maxInputBytes ?? defs.maxInputBytes
               const resolvedOutputTokens = cfg.maxOutputTokens ?? defs.maxOutputTokens
               const resolvedTimeoutMs = cfg.timeoutMs ?? defs.timeoutMs
+              const resolvedEffort = typeof cfg.reasoningEffort === 'string' ? cfg.reasoningEffort : ''
+              const resolvedDebugLog = typeof cfg.debugLog === 'string' && cfg.debugLog !== ''
+              const resolvedDebugLogPath = resolvedDebugLog ? cfg.debugLog : ''
 
               setEditable(data.editable !== false)
               setDefaults(defs)
+              setDebugLogDefaultPath(typeof data.debugLogDefaultPath === 'string' ? data.debugLogDefaultPath : '')
               if (typeof data.maxTimeoutMs === 'number' && data.maxTimeoutMs > 0) {
                 setMaxTimeoutMs(data.maxTimeoutMs)
               }
@@ -631,6 +639,9 @@ export function createClientPlugin(React, options = {}) {
                 maxInputBytes: resolvedInputBytes,
                 maxOutputTokens: resolvedOutputTokens,
                 timeoutMs: resolvedTimeoutMs,
+                reasoningEffort: resolvedEffort,
+                debugLog: resolvedDebugLog,
+                debugLogPath: resolvedDebugLogPath,
               })
               setDraft({
                 routeMode: hasPinned ? 'custom' : 'session',
@@ -640,10 +651,15 @@ export function createClientPlugin(React, options = {}) {
                 maxInputBytes: String(resolvedInputBytes),
                 maxOutputTokens: String(resolvedOutputTokens),
                 timeoutMs: String(resolvedTimeoutMs),
+                reasoningEffort: resolvedEffort,
+                debugLog: resolvedDebugLog,
+                debugLogPath: resolvedDebugLogPath,
               })
               if (resolvedInputBytes !== defs.maxInputBytes
                 || resolvedOutputTokens !== defs.maxOutputTokens
-                || resolvedTimeoutMs !== defs.timeoutMs) {
+                || resolvedTimeoutMs !== defs.timeoutMs
+                || resolvedEffort !== ''
+                || resolvedDebugLog) {
                 setAdvancedOpen(true)
               }
               setLoadState('ready')
@@ -714,8 +730,16 @@ export function createClientPlugin(React, options = {}) {
 
         const trimmedProvider = draft.provider.trim()
         const trimmedModel = draft.model.trim()
+        const trimmedEffort = draft.reasoningEffort.trim()
+        const trimmedDebugLogPath = draft.debugLogPath.trim()
         const routeValid = draft.routeMode === 'session' || (trimmedProvider.length > 0 && trimmedModel.length > 0)
-        const formValid = limitsValid && routeValid
+        const effortValid = trimmedEffort === '' || /^[^\s]{1,64}$/u.test(trimmedEffort)
+        const debugLogValid = !draft.debugLog || trimmedDebugLogPath === '' || !/\s/u.test(trimmedDebugLogPath)
+        const formValid = limitsValid && routeValid && effortValid && debugLogValid
+        // An empty path means "the default file", which the host echoes back as an absolute path.
+        const effectiveDebugLogPath = draft.debugLog
+          ? (trimmedDebugLogPath === '' ? debugLogDefaultPath : trimmedDebugLogPath)
+          : ''
 
         const isDirty = baseline !== null && (
           baseline.routeMode !== draft.routeMode
@@ -723,12 +747,17 @@ export function createClientPlugin(React, options = {}) {
           || baseline.maxInputBytes !== parsedInputBytes
           || baseline.maxOutputTokens !== parsedOutputTokens
           || baseline.timeoutMs !== parsedTimeoutMs
+          || baseline.reasoningEffort !== trimmedEffort
+          || baseline.debugLog !== draft.debugLog
+          || (draft.debugLog && baseline.debugLogPath !== effectiveDebugLogPath)
         )
 
         const isAtDefaults = draft.routeMode === 'session'
           && parsedInputBytes === defaults.maxInputBytes
           && parsedOutputTokens === defaults.maxOutputTokens
           && parsedTimeoutMs === defaults.timeoutMs
+          && trimmedEffort === ''
+          && !draft.debugLog
 
         const currentProv = providers.find(p => p.id === draft.provider) ?? null
         const hasCatalogModels = Boolean(currentProv && Array.isArray(currentProv.models) && currentProv.models.length > 0)
@@ -788,6 +817,9 @@ export function createClientPlugin(React, options = {}) {
             maxInputBytes: String(defaults.maxInputBytes),
             maxOutputTokens: String(defaults.maxOutputTokens),
             timeoutMs: String(defaults.timeoutMs),
+            reasoningEffort: '',
+            debugLog: false,
+            debugLogPath: '',
           })
         }
 
@@ -801,12 +833,18 @@ export function createClientPlugin(React, options = {}) {
             timeoutMs: parsedTimeoutMs,
             provider: draft.routeMode === 'custom' ? trimmedProvider : null,
             model: draft.routeMode === 'custom' ? trimmedModel : null,
+            reasoningEffort: trimmedEffort !== '' ? trimmedEffort : null,
+            // `true` keeps the default file; a path is only sent when the user chose another location.
+            debugLog: draft.debugLog
+              ? (trimmedDebugLogPath !== '' && trimmedDebugLogPath !== debugLogDefaultPath ? trimmedDebugLogPath : true)
+              : false,
           }
           saveConfigToHost(payload)
             .then((res) => {
               const saved = res?.config ?? payload
               const savedCustom = typeof saved.provider === 'string' && saved.provider !== ''
                 && typeof saved.model === 'string' && saved.model !== ''
+              const savedDebugLog = typeof saved.debugLog === 'string' && saved.debugLog !== ''
               setBaseline({
                 routeMode: savedCustom ? 'custom' : 'session',
                 provider: savedCustom ? saved.provider : '',
@@ -814,6 +852,9 @@ export function createClientPlugin(React, options = {}) {
                 maxInputBytes: saved.maxInputBytes,
                 maxOutputTokens: saved.maxOutputTokens,
                 timeoutMs: saved.timeoutMs,
+                reasoningEffort: typeof saved.reasoningEffort === 'string' ? saved.reasoningEffort : '',
+                debugLog: savedDebugLog,
+                debugLogPath: savedDebugLog ? saved.debugLog : '',
               })
               setFeedback({ kind: 'saved', text: translate('cfg.saved') })
             })
@@ -830,7 +871,11 @@ export function createClientPlugin(React, options = {}) {
 
         const validationMessage = !routeValid
           ? translate('cfg.invalidRoute')
-          : (!limitsValid ? translate('cfg.invalidLimits') : null)
+          : (!limitsValid
+              ? translate('cfg.invalidLimits')
+              : (!effortValid
+                  ? translate('cfg.invalidEffort')
+                  : (!debugLogValid ? translate('cfg.invalidDebugLogPath') : null)))
 
         const controlsDisabled = !editable || saving
 
@@ -964,7 +1009,7 @@ export function createClientPlugin(React, options = {}) {
                 'aria-expanded': advancedOpen,
                 onClick: () => { setAdvancedOpen(open => !open) },
               },
-              `${advancedOpen ? '▾' : '▸'} ${translate('cfg.advancedToggle')} (${draft.timeoutMs} ms · ${draft.maxInputBytes} B · ${draft.maxOutputTokens} tok)`,
+              `${advancedOpen ? '▾' : '▸'} ${translate('cfg.advancedToggle')} (${draft.timeoutMs} ms · ${draft.maxInputBytes} B · ${draft.maxOutputTokens} tok · ${trimmedEffort !== '' ? trimmedEffort : translate('cfg.reasoningEffortAuto')})`,
             ),
             advancedOpen
               ? h(
@@ -1018,6 +1063,56 @@ export function createClientPlugin(React, options = {}) {
                       value: draft.maxOutputTokens,
                       onChange: ev => updateDraft({ maxOutputTokens: ev.target.value }),
                     }),
+                  ),
+                  h(
+                    'div',
+                    { className: 'dsh-nss-cfg-field', 'data-nss-cfg-field-effort': '' },
+                    h('label', { htmlFor: `${idPrefix}-effort` }, translate('cfg.reasoningEffort')),
+                    h('input', {
+                      id: `${idPrefix}-effort`,
+                      type: 'text',
+                      className: 'dsh-nss-cfg-control',
+                      'data-nss-cfg-effort': '',
+                      'aria-describedby': `${idPrefix}-effort-hint`,
+                      disabled: controlsDisabled,
+                      value: draft.reasoningEffort,
+                      placeholder: translate('cfg.reasoningEffortPlaceholder'),
+                      spellCheck: false,
+                      onChange: ev => updateDraft({ reasoningEffort: ev.target.value }),
+                    }),
+                    h('p', { id: `${idPrefix}-effort-hint`, className: 'dsh-nss-cfg-hint' }, translate('cfg.reasoningEffortHint')),
+                  ),
+                  h(
+                    'div',
+                    { className: 'dsh-nss-cfg-field dsh-nss-cfg-field-wide', 'data-nss-cfg-field-debug-log': '' },
+                    h(
+                      'label',
+                      { className: 'dsh-nss-cfg-check', htmlFor: `${idPrefix}-debug-log` },
+                      h('input', {
+                        id: `${idPrefix}-debug-log`,
+                        type: 'checkbox',
+                        'data-nss-cfg-debug-log': '',
+                        disabled: controlsDisabled,
+                        checked: draft.debugLog,
+                        onChange: ev => updateDraft({ debugLog: ev.target.checked }),
+                      }),
+                      translate('cfg.debugLog'),
+                    ),
+                    draft.debugLog
+                      ? h('input', {
+                          id: `${idPrefix}-debug-log-path`,
+                          type: 'text',
+                          className: 'dsh-nss-cfg-control',
+                          'data-nss-cfg-debug-log-path': '',
+                          'aria-label': translate('cfg.debugLogPath'),
+                          disabled: controlsDisabled,
+                          value: draft.debugLogPath,
+                          placeholder: debugLogDefaultPath,
+                          spellCheck: false,
+                          onChange: ev => updateDraft({ debugLogPath: ev.target.value }),
+                        })
+                      : null,
+                    h('p', { className: 'dsh-nss-cfg-hint' }, translate('cfg.debugLogHint')),
                   ),
                 )
               : null,
