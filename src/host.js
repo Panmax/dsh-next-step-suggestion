@@ -264,11 +264,33 @@ function hasRunningDescendantSubagent(ctx, sessionId) {
   )
 }
 
-function hasRunningSessionJob(ctx, sessionId) {
+/** Epoch ms of the latest `turn/start`, if the snapshot carries timestamps. */
+function latestTurnStartedAt(events) {
+  if (!Array.isArray(events)) return undefined
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (ev?.type === 'turn/start' && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
+      return ev.time
+    }
+  }
+  return undefined
+}
+
+/**
+ * A job started before the latest turn is a long-lived daemon (watch loop, dev server), not work
+ * the current turn is waiting on. Only jobs spawned during the latest turn should suppress
+ * suggestions; otherwise one permanent background job disables the feature for the whole session.
+ */
+function hasRunningSessionJob(ctx, sessionId, turnStartedAt) {
   const jobsSvc = getService(ctx, 'jobs')
   if (typeof jobsSvc?.list !== 'function') return false
   const jobs = jobsSvc.list(sessionId)
-  return Array.isArray(jobs) && jobs.some(job => job && (job.status === 'running' || job.status === 'stopping'))
+  return Array.isArray(jobs) && jobs.some(job => {
+    if (!job || (job.status !== 'running' && job.status !== 'stopping')) return false
+    if (typeof turnStartedAt !== 'number') return true
+    // Missing startedAt is treated conservatively as current-turn work.
+    return typeof job.startedAt !== 'number' || job.startedAt >= turnStartedAt
+  })
 }
 
 /**
@@ -276,9 +298,10 @@ function hasRunningSessionJob(ctx, sessionId) {
  * and no active background subagents, background jobs, or armed goal continuations.
  * @param {any} ctx
  * @param {any} agent
+ * @param {readonly Record<string, any>[] | undefined} [events] - Session snapshot, when already read.
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-function checkAgentIdle(ctx, agent) {
+function checkAgentIdle(ctx, agent, events) {
   if (!agent || !agent.session) return { ok: false, reason: 'agent-not-found' }
   if (agent.session.header?.origin === 'subagent') return { ok: false, reason: 'subagent' }
   if (agent.status !== 'idle') return { ok: false, reason: 'agent-running' }
@@ -288,7 +311,15 @@ function checkAgentIdle(ctx, agent) {
   if (hasRunningDescendantSubagent(ctx, agent.id)) {
     return { ok: false, reason: 'subagent-running' }
   }
-  if (hasRunningSessionJob(ctx, agent.id)) {
+  let turnStartedAt = latestTurnStartedAt(events)
+  if (turnStartedAt === undefined && events === undefined) {
+    try {
+      turnStartedAt = latestTurnStartedAt(agent.session.snapshotEvents())
+    } catch {
+      // Fall through to the conservative "any running job" gate when the snapshot is unreadable.
+    }
+  }
+  if (hasRunningSessionJob(ctx, agent.id, turnStartedAt)) {
     return { ok: false, reason: 'background-job-running' }
   }
   try {
@@ -559,9 +590,8 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
 
     const agents = getService(ctx, 'agents')
     const agent = agents?.get?.(sessionId)
-    const idleCheck = checkAgentIdle(ctx, agent)
-    if (!idleCheck.ok) {
-      return { status: 'ineligible', turn: null, suggestion: null, reason: idleCheck.reason }
+    if (!agent || !agent.session) {
+      return { status: 'ineligible', turn: null, suggestion: null, reason: 'agent-not-found' }
     }
 
     let events
@@ -569,6 +599,11 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
       events = agent.session.snapshotEvents()
     } catch {
       return { status: 'ineligible', turn: null, suggestion: null, reason: 'unreadable-session' }
+    }
+
+    const idleCheck = checkAgentIdle(ctx, agent, events)
+    if (!idleCheck.ok) {
+      return { status: 'ineligible', turn: null, suggestion: null, reason: idleCheck.reason }
     }
 
     const extracted = extractTurnContext(events, config.maxInputBytes)
@@ -653,7 +688,7 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
 
       // Re-verify session and turn state after async LLM completion.
       const currentAgent = getService(ctx, 'agents')?.get?.(sessionId)
-      if (!checkAgentIdle(ctx, currentAgent).ok) {
+      if (!currentAgent?.session) {
         return { status: 'stale', turn, suggestion: null, reason: 'session-advanced' }
       }
       let latestEvents
@@ -661,6 +696,9 @@ export function createSuggestionCoordinator(ctx, rawConfig = {}) {
         latestEvents = currentAgent.session.snapshotEvents()
       } catch {
         return { status: 'stale', turn, suggestion: null, reason: 'session-closed' }
+      }
+      if (!checkAgentIdle(ctx, currentAgent, latestEvents).ok) {
+        return { status: 'stale', turn, suggestion: null, reason: 'session-advanced' }
       }
       const latestCheck = extractTurnContext(latestEvents, config.maxInputBytes)
       if (!latestCheck.eligible || latestCheck.turn !== turn) {

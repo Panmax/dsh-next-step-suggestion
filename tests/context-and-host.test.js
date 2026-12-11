@@ -23,9 +23,11 @@ const dshHome = dirname(defaultDebugLogPath())
 function buildCompletedSessionEvents({
   turn = 1,
   userText = '帮我修复登录超时 bug',
+  userSourceKind = 'user',
   assistantText = '已修复登录超时重连逻辑，但尚未运行相关回归测试。',
   endReason = { kind: 'completed' },
   interrupted = false,
+  turnStartedAt,
   toolCalls = ['read', 'edit', 'edit'],
   rawToolOutput = 'SECRET_RAW_TOOL_LOG_OUTPUT_SHOULD_NEVER_LEAK',
 } = {}) {
@@ -38,6 +40,7 @@ function buildCompletedSessionEvents({
     {
       type: 'turn/start',
       seq: 1,
+      ...(turnStartedAt !== undefined ? { time: turnStartedAt } : {}),
       data: { turn },
     },
     {
@@ -45,7 +48,7 @@ function buildCompletedSessionEvents({
       seq: 2,
       data: {
         role: 'user',
-        source: { kind: 'user' },
+        source: { kind: userSourceKind },
         content: [
           {
             type: 'text',
@@ -125,6 +128,26 @@ test('extractTurnContext keeps only bounded recent context and excludes raw tool
   assert.doesNotMatch(result.promptInput, /PRIVATE_REASONING_TRACE/)
   assert.doesNotMatch(result.promptInput, /INTERNAL_REMINDER_DO_NOT_FORWARD/)
   assert.doesNotMatch(result.promptInput, /huge_secret_arg/)
+})
+
+test('extractTurnContext requires a human message in the latest turn instead of reusing an older prompt', () => {
+  const humanTurn = buildCompletedSessionEvents({ turn: 1, userText: '原始人工请求：修复登录问题' })
+  const scheduleTurn = buildCompletedSessionEvents({
+    turn: 2,
+    userText: '定时任务：检查服务状态',
+    userSourceKind: 'schedule',
+  })
+  assert.deepEqual(extractTurnContext([...humanTurn, ...scheduleTurn], 6000), {
+    eligible: false,
+    turn: 2,
+    reason: 'no-human-prompt',
+  })
+
+  const nextHumanTurn = buildCompletedSessionEvents({ turn: 2, userText: '第二个真实请求：补测试' })
+  const result = extractTurnContext([...humanTurn, ...nextHumanTurn], 6000)
+  assert.equal(result.eligible, true)
+  assert.match(result.promptInput, /"previousUserPrompt":"原始人工请求：修复登录问题"/)
+  assert.match(result.promptInput, /"userPrompt":"第二个真实请求：补测试"/)
 })
 
 test('extractTurnContext skips streaming, aborted, errored, max-tokens, and interrupted turns', () => {
@@ -804,8 +827,10 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
   let goalArmed = false
   let subagentRunning = false
   let bgJobRunning = false
+  let bgJobStartedAt
   const usedRoutes = []
   let currentTurn = 1
+  const currentTurnStartedAt = 1_700_000_000_000
 
   const fakeEntry = { options: { id: 'next-step-suggestion' } }
   const agent = {
@@ -816,7 +841,7 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
     session: {
       id: 'sess-cfg',
       header: {},
-      snapshotEvents: () => buildCompletedSessionEvents({ turn: currentTurn }),
+      snapshotEvents: () => buildCompletedSessionEvents({ turn: currentTurn, turnStartedAt: currentTurnStartedAt }),
     },
   }
   const childAgent = {
@@ -851,7 +876,9 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
       }
       if (key === 'jobs') {
         return {
-          list: caller => (caller === 'sess-cfg' && bgJobRunning ? [{ id: 'job-1', status: 'running' }] : []),
+          list: caller => (caller === 'sess-cfg' && bgJobRunning
+            ? [{ id: 'job-1', status: 'running', ...(bgJobStartedAt !== undefined ? { startedAt: bgJobStartedAt } : {}) }]
+            : []),
         }
       }
       if (key === 'goal') {
@@ -992,8 +1019,19 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
   assert.equal(usedRoutes.length, 0)
   subagentRunning = false
 
-  // Running background job skips suggestion generation (`background-job-running`).
+  // A daemon started before the latest turn does not suppress suggestions.
   bgJobRunning = true
+  bgJobStartedAt = currentTurnStartedAt - 60_000
+  const oldJobRes = await callRoute(SUGGEST_ROUTE_PATH, {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'sess-cfg', expectedTurn: 999 }),
+  })
+  assert.equal(oldJobRes.json.status, 'stale')
+  assert.equal(oldJobRes.json.reason, 'turn-mismatch')
+  assert.equal(usedRoutes.length, 0)
+
+  // A job started during the latest turn still suppresses suggestion generation.
+  bgJobStartedAt = currentTurnStartedAt
   const jobRes = await callRoute(SUGGEST_ROUTE_PATH, {
     method: 'POST',
     body: JSON.stringify({ sessionId: 'sess-cfg', expectedTurn: 1 }),
@@ -1002,6 +1040,7 @@ test('Standard Schema Config validator, unknown key rejection, armed goal gate, 
   assert.equal(jobRes.json.reason, 'background-job-running')
   assert.equal(usedRoutes.length, 0)
   bgJobRunning = false
+  bgJobStartedAt = undefined
 
   // Before pinning a model, suggest uses session's model (`anthropic/claude-opus-4-6`).
   await callRoute(SUGGEST_ROUTE_PATH, {

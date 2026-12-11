@@ -238,9 +238,11 @@ export function extractTurnContext(events, maxInputBytes) {
     return { eligible: false, turn: startTurn, reason: 'no-final-assistant-text' }
   }
 
-  // Collect at most the 2 most recent human-authored user messages up to lastEndIdx.
+  // Collect human-authored user messages from the current turn only. Scheduled and other automated
+  // turns have no human prompt; falling back to an older human message would let a stale request
+  // drive suggestions after unrelated watchdog/background turns.
   const recentUserTexts = []
-  for (let i = lastEndIdx; i >= 0 && recentUserTexts.length < 2; i--) {
+  for (let i = lastEndIdx; i >= lastStartIdx && recentUserTexts.length < 2; i--) {
     const ev = events[i]
     if (ev?.type !== 'user/message') continue
     const msg = ev.data
@@ -255,9 +257,27 @@ export function extractTurnContext(events, maxInputBytes) {
     return { eligible: false, turn: startTurn, reason: 'no-human-prompt' }
   }
 
+  // The immediately preceding human message still helps interpret the current prompt, but it is
+  // context only: eligibility above requires a human message inside the current turn.
+  let previousTurnUserPrompt
+  if (recentUserTexts.length < 2) {
+    for (let i = lastStartIdx - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev?.type !== 'user/message') continue
+      const msg = ev.data
+      if (msg?.source?.kind !== 'user') continue
+      const text = extractTextBlocks(msg.content)
+      if (text.length > 0) {
+        previousTurnUserPrompt = text
+        break
+      }
+    }
+  }
+
   const toolsUsed = [...toolCounts.entries()].slice(0, 8).map(([tool, count]) => ({ tool, count }))
   const currentUserPrompt = clipHeadTail(recentUserTexts[recentUserTexts.length - 1], 450, 450)
-  const previousUserPrompt = recentUserTexts.length > 1 ? clipHeadTail(recentUserTexts[0], 220, 220) : undefined
+  const previousPromptText = recentUserTexts.length > 1 ? recentUserTexts[0] : previousTurnUserPrompt
+  const previousUserPrompt = previousPromptText ? clipHeadTail(previousPromptText, 220, 220) : undefined
   const assistantReply = clipHeadTail(latestAssistantText, 650, 1750)
 
   const toolFeatures = {
