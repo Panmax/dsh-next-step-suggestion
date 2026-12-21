@@ -70,6 +70,9 @@ export function apply(ctx, config) {
     () => ctx.webServer.register({
       kind: 'exact',
       path: SUGGEST_ROUTE_PATH,
+      // DSH >= 0.2.2-rc.2: webServer admits routes itself (`auth` defaults to 'required');
+      // declare it explicitly instead of the removed `connection.requestRejection` check.
+      auth: 'required',
       handler: routeHandler,
     }),
     `next-step-suggestion: POST ${SUGGEST_ROUTE_PATH}`,
@@ -79,6 +82,7 @@ export function apply(ctx, config) {
     () => ctx.webServer.register({
       kind: 'exact',
       path: CONFIG_ROUTE_PATH,
+      auth: 'required',
       handler: configRouteHandler,
     }),
     `next-step-suggestion: GET/POST ${CONFIG_ROUTE_PATH}`,

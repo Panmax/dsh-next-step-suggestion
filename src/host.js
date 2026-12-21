@@ -323,8 +323,11 @@ function checkAgentIdle(ctx, agent, events) {
     return { ok: false, reason: 'background-job-running' }
   }
   try {
-    const goalView = getService(ctx, 'goal')?.get?.(agent)
-    if (goalView?.goal?.phase === 'active' && goalView?.activation === 'armed') {
+    // DSH 0.3.x renamed the optional goal service to `goals` and returns GoalView with
+    // `phase` at the top level; keep the pre-0.3 shape working for older runtimes.
+    const goalView = (getService(ctx, 'goals') ?? getService(ctx, 'goal'))?.get?.(agent)
+    const goalPhase = goalView?.phase ?? goalView?.goal?.phase
+    if (goalPhase === 'active' && goalView?.activation === 'armed') {
       return { ok: false, reason: 'goal-active' }
     }
   } catch {
